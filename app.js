@@ -55,3 +55,110 @@ main.addEventListener('submit',e=>{if(e.target.id==='searchform'){e.preventDefau
 main.addEventListener('input',e=>{if(e.target.id==='libQuery'){libQuery=e.target.value;const arr=filtered();$('#listcount').textContent=arr.length+' 曲';$('#liblist').innerHTML=arr.length?arr.map(s=>track(s)).join(''):empty('該当する曲がありません','検索条件を変えてください。')}else if(e.target.id==='note'){const s=current();if(s){s.note=e.target.value;persist()}}else if(e.target.id==='seek')seekTo(Number(e.target.value))});
 main.addEventListener('change',async e=>{if(e.target.id==='sort'){sort=e.target.value;render()}else if(e.target.id==='key'){changeSong(s=>s.key=Number(e.target.value),false);toast('キーを保存しました')}else if(e.target.id==='audiofile'){const f=e.target.files[0],s=current();if(!f||!s)return;if(f.size>100*1024*1024){toast('100MB以下の音源を選択してください');return}try{await putAudio(s.id,f);s.audioName=f.name;persist();if(detailId===s.id){stopPractice();render()}toast('音源を保存しました')}catch{toast('音源を保存できませんでした。空き容量をご確認ください。')}}});
 render();if('serviceWorker'in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('./sw.js').catch(console.warn);
+
+/* 音楽プレイヤー v1.1 — 既存のカラオケ練習とは別の再生状態 */
+const musicAudio=document.createElement('audio');
+musicAudio.preload='metadata';musicAudio.setAttribute('playsinline','');document.body.append(musicAudio);
+const musicBar=document.createElement('section');
+musicBar.id='musicBar';musicBar.hidden=true;musicBar.setAttribute('aria-label','音楽プレイヤー');
+musicBar.innerHTML='<div class="mp-info"><div id="mpCover"></div><div class="mp-name"><strong id="mpTitle"></strong><small id="mpArtist"></small></div><button data-music="close" aria-label="プレイヤーを閉じる">×</button></div><div class="mp-controls"><button data-music="shuffle" aria-pressed="false">⇄</button><button data-music="prev" aria-label="前の曲">⏮</button><button data-music="toggle" id="mpToggle" aria-label="再生・一時停止">▶</button><button data-music="next" aria-label="次の曲">⏭</button><button data-music="repeat" aria-pressed="false">↻</button></div><div class="mp-time"><small id="mpNow">0:00</small><input id="mpSeek" type="range" min="0" max="1" step="0.1" value="0" aria-label="再生位置"><small id="mpTotal">0:00</small></div>';
+document.body.append(musicBar);
+const musicStyle=document.createElement('style');
+musicStyle.textContent='#musicBar{position:fixed;z-index:6;bottom:calc(76px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(calc(100% - 20px),680px);padding:9px 13px;background:var(--white);border:1px solid var(--line);border-radius:18px;box-shadow:0 5px 22px #312b3620}#musicBar[hidden]{display:none}.mp-info,.mp-controls,.mp-time{display:flex;align-items:center;gap:8px}.mp-name{flex:1;min-width:0}.mp-name strong,.mp-name small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mp-name small,.mp-time small{color:var(--muted)}#mpCover .cover{width:40px;height:40px;flex:none}.mp-controls{justify-content:center}.mp-controls button,.mp-info>button{min-width:42px;min-height:34px;color:var(--plum);font-size:19px}.mp-controls button[aria-pressed=true]{background:var(--pink);border-radius:12px}.mp-time input{flex:1;min-width:0;accent-color:var(--plum)}body.music-open .shell{padding-bottom:calc(255px + env(safe-area-inset-bottom))}.track.music-track{flex-wrap:wrap}.music-track .trackopen{flex:1;min-width:0}.track-actions{flex-basis:100%;display:flex;gap:6px;flex-wrap:wrap;padding:0 2px 2px}.track-actions button{font-size:12px;min-height:32px;padding:5px 9px}.music-tools{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}';
+document.head.append(musicStyle);
+const musicInput=document.createElement('input');musicInput.type='file';musicInput.accept='audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg';musicInput.hidden=true;document.body.append(musicInput);
+let musicAttachId='',musicId='',musicURL='',musicToken=0,musicShuffle=false,musicRepeat=false,musicQueue=[];
+function musicSongs(){return songs.filter(s=>s.audioName)}
+function musicSession(s){
+ if(!('mediaSession' in navigator))return;
+ const m=navigator.mediaSession;
+ try{m.metadata=new MediaMetadata({title:s.title,artist:s.artist,album:s.album,artwork:s.art?[{src:s.art}]:[{src:new URL('./icon-192.png',location.href).href,sizes:'192x192',type:'image/png'}]})}catch{}
+ const actions={play:()=>musicAudio.play().catch(()=>toast('アプリで再生を押してください')),pause:()=>musicAudio.pause(),stop:()=>musicAudio.pause(),previoustrack:()=>musicStep(-1),nexttrack:()=>musicStep(1),seekto:d=>musicSeek(d.seekTime),seekbackward:d=>musicSeek(musicAudio.currentTime-(d.seekOffset||10)),seekforward:d=>musicSeek(musicAudio.currentTime+(d.seekOffset||10))};
+ for(const [name,handler] of Object.entries(actions)){try{m.setActionHandler(name,handler)}catch{}}
+}
+function musicSeek(t){if(Number.isFinite(t)&&Number.isFinite(musicAudio.duration))musicAudio.currentTime=Math.max(0,Math.min(t,musicAudio.duration))}
+function musicPaint(){
+ $('#mpToggle').textContent=musicAudio.paused?'▶':'Ⅱ';$('#mpNow').textContent=fmt(musicAudio.currentTime);
+ const d=musicAudio.duration,valid=Number.isFinite(d)&&d>0;$('#mpSeek').max=valid?d:1;$('#mpSeek').value=valid?musicAudio.currentTime:0;$('#mpTotal').textContent=fmt(valid?d:0);
+ if(musicId&&'mediaSession'in navigator&&audio.paused){try{navigator.mediaSession.playbackState=musicAudio.paused?'paused':'playing';if(valid)navigator.mediaSession.setPositionState({duration:d,position:Math.min(d,musicAudio.currentTime),playbackRate:musicAudio.playbackRate})}catch{}}
+}
+function musicClose(){musicToken++;musicAudio.pause();musicAudio.removeAttribute('src');musicAudio.load();if(musicURL)URL.revokeObjectURL(musicURL);musicURL='';musicId='';musicBar.hidden=true;document.body.classList.remove('music-open');if('mediaSession'in navigator&&audio.paused){try{navigator.mediaSession.metadata=null;navigator.mediaSession.playbackState='none';for(const a of ['play','pause','stop','previoustrack','nexttrack','seekto','seekbackward','seekforward']){try{navigator.mediaSession.setActionHandler(a,null)}catch{}}}catch{}}}
+async function musicPlay(id,queue){
+ const s=songs.find(t=>t.id===id&&t.audioName);if(!s){toast('音源ファイルを登録してください');return}
+ if(queue)musicQueue=queue;
+ stopPractice();
+ if(musicId===id&&musicURL){musicSession(s);try{await musicAudio.play()}catch{toast('再生ボタンをもう一度押してください')}return}
+ const token=++musicToken;musicAudio.pause();
+ try{
+  const file=await getAudio(id);if(token!==musicToken)return;
+  if(!file){toast('音源が見つかりません。再登録してください');return}
+  if(musicURL)URL.revokeObjectURL(musicURL);musicURL=URL.createObjectURL(file);musicId=id;musicAudio.src=musicURL;
+  $('#mpCover').innerHTML=cover(s);$('#mpTitle').textContent=s.title;$('#mpArtist').textContent=s.artist;musicBar.hidden=false;document.body.classList.add('music-open');musicSession(s);
+  try{await musicAudio.play()}catch{toast('再生ボタンをもう一度押してください')}musicPaint();
+ }catch{toast('音源を読み込めませんでした')}
+}
+function musicStep(dir,auto=false){
+ const available=musicSongs().map(s=>s.id),q=musicQueue.filter(id=>available.includes(id));if(!q.length)return;
+ const i=q.indexOf(musicId);if(dir<0&&musicAudio.currentTime>3){musicSeek(0);return}
+ if(auto&&musicRepeat&&q.length===1){musicSeek(0);musicAudio.play().catch(()=>{});return}
+ if(auto&&!musicRepeat&&!musicShuffle&&i===q.length-1){musicPaint();return}
+ const pool=q.filter(id=>id!==musicId);const id=musicShuffle&&dir>0&&pool.length?pool[Math.floor(Math.random()*pool.length)]:q[(i+dir+q.length)%q.length];
+ if(id===musicId){musicSeek(0);musicAudio.play().catch(()=>{});return}musicPlay(id);
+}
+for(const event of ['timeupdate','loadedmetadata','play','pause','durationchange'])musicAudio.addEventListener(event,musicPaint);
+musicAudio.addEventListener('ended',()=>musicStep(1,true));musicAudio.addEventListener('error',()=>{if(musicId)toast('この音源形式は再生できない可能性があります')});
+audio.addEventListener('play',()=>{if(musicId)musicClose();if('mediaSession'in navigator){const s=current();try{navigator.mediaSession.metadata=s?new MediaMetadata({title:s.title,artist:s.artist}):null;for(const a of ['play','pause','stop','previoustrack','nexttrack','seekto','seekbackward','seekforward']){try{navigator.mediaSession.setActionHandler(a,null)}catch{}}}catch{}}});
+$('#mpSeek').addEventListener('input',e=>musicSeek(Number(e.target.value)));
+const oldTrack=track;
+track=function(s,isSearch=false){
+ const buttons=isSearch?'<button class="secondary" data-copy-song="'+esc(s.id)+'">リンクコピー</button><button class="secondary" data-attach-song="'+esc(s.id)+'">音源を添付</button>':(s.audioName?'<button class="secondary" data-listen-song="'+esc(s.id)+'">▶ 再生</button>':'<button class="secondary" data-attach-song="'+esc(s.id)+'">＋ 音源</button>');
+ return oldTrack(s,isSearch).replace('class="track"','class="track music-track"').replace('</article>','<div class="track-actions">'+buttons+'</div></article>');
+};
+const oldRender=render;
+render=function(){
+ oldRender();
+ if(page==='library'){
+  const tools=document.createElement('div');tools.className='music-tools';tools.innerHTML='<button class="primary" data-play-all>▶ 再生できる曲を聴く</button><button class="secondary" data-bulk-audio>＋ 音源一括追加</button>';main.querySelector('.pagehead')?.after(tools);
+ }
+ if(page==='detail'){
+  const s=songs.find(t=>t.id===detailId)||results.find(t=>t.id===detailId);
+  if(s){const tools=document.createElement('div');tools.className='music-tools';tools.innerHTML='<button class="secondary" data-copy-song="'+esc(s.id)+'">リンクコピー</button><button class="secondary" data-attach-song="'+esc(s.id)+'">音源を添付</button>'+(s.audioName?'<button class="primary" data-listen-song="'+esc(s.id)+'">▶ 音楽として再生</button>':'');main.querySelector('.detailhead')?.after(tools)}
+ }
+ if(musicId&&!songs.some(s=>s.id===musicId&&s.audioName))musicClose();
+};
+function musicCopyDialog(s){
+ const links=[['公式の曲ページ',s.url||searchLink(s,'apple')],['YouTubeの検索結果',searchLink(s,'youtube')]];
+ showModal(modalHead('リンクをコピー')+'<p class="notice">YouTubeは動画そのものではなく、曲名での検索結果のリンクです。</p>'+links.map(([label,url],i)=>'<label class="formlabel">'+label+'<input readonly id="musicLink'+i+'" value="'+esc(url)+'"></label><button class="secondary full" data-copy-link="'+i+'">コピー</button>').join(''));
+}
+async function musicCopy(i){
+ const field=$('#musicLink'+i);if(!field)return;
+ try{await navigator.clipboard.writeText(field.value);toast('リンクをコピーしました')}catch{field.focus();field.select();field.setSelectionRange(0,field.value.length);try{if(document.execCommand('copy')){toast('リンクをコピーしました');return}}catch{}toast('選択されたリンクを手動でコピーしてください')}
+}
+function musicAttach(id){musicAttachId=id;musicInput.multiple=!id;musicInput.value='';musicInput.click()}
+musicInput.addEventListener('change',async()=>{
+ const id=musicAttachId,files=[...musicInput.files];musicInput.value='';let n=0,failed=0;
+ for(const file of files){
+  if(file.size>100*1024*1024||!file.size||(!file.type.startsWith('audio/')&&!/\.(mp3|m4a|wav|aac|flac|ogg)$/i.test(file.name))){failed++;continue}
+  const existing=id?(songs.find(s=>s.id===id)||results.find(s=>s.id===id)):null;if(id&&!existing){failed++;continue}
+  const saved=existing&&songs.find(s=>s.id===existing.id);
+  const song=saved||clean(existing||{title:file.name.replace(/\.[^.]+$/,''),id:uid()});const previous=song.audioName;
+  try{await putAudio(song.id,file);song.audioName=file.name;if(!saved)songs.unshift(song);if(!persist()){song.audioName=previous;if(!saved)songs=songs.filter(s=>s.id!==song.id);failed++;continue}if(musicId===song.id)musicClose();n++}catch{failed++}
+ }
+ render();toast(n+' 曲の音源を保存しました'+(failed?'（失敗 '+failed+' 件）':''));
+});
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;const d=b.dataset;
+ if(d.copySong){const s=songs.find(t=>t.id===d.copySong)||results.find(t=>t.id===d.copySong);if(s)musicCopyDialog(s);return}
+ if('copyLink'in d){musicCopy(d.copyLink);return}
+ if(d.attachSong){musicAttach(d.attachSong);return}
+ if('bulkAudio'in d){musicAttach('');return}
+ if(d.listenSong){const q=(page==='library'?filtered():musicSongs()).filter(s=>s.audioName).map(s=>s.id);musicPlay(d.listenSong,q.includes(d.listenSong)?q:[d.listenSong,...q]);return}
+ if('playAll'in d){const q=filtered().filter(s=>s.audioName).map(s=>s.id);if(q.length)musicPlay(q[0],q);else toast('先に音源を登録してください');return}
+ if(d.music==='close')musicClose();
+ if(d.music==='toggle'){if(musicAudio.paused){stopPractice();const s=songs.find(t=>t.id===musicId);if(s)musicSession(s);musicAudio.play().catch(()=>toast('再生できませんでした'))}else musicAudio.pause()}
+ if(d.music==='prev')musicStep(-1);
+ if(d.music==='next')musicStep(1);
+ if(d.music==='shuffle'){musicShuffle=!musicShuffle;b.setAttribute('aria-pressed',String(musicShuffle));toast(musicShuffle?'シャッフル ON':'シャッフル OFF')}
+ if(d.music==='repeat'){musicRepeat=!musicRepeat;b.setAttribute('aria-pressed',String(musicRepeat));toast(musicRepeat?'全曲リピート ON':'リピート OFF')}
+});
+render();
